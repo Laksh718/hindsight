@@ -92,6 +92,7 @@ export async function runTurn(deps: AgentDeps, input: TurnInput, emit: (e: Agent
   ];
 
   // 3. The loop: stream, run searches, repeat until the model answers.
+  const base = messages.length; // everything after this is the tool exchange
   const book = new SourceBook();
   const searches: SearchRecord[] = [];
   let answer = '';
@@ -131,6 +132,18 @@ export async function runTurn(deps: AgentDeps, input: TurnInput, emit: (e: Agent
       for (const { call, run } of runs) {
         searches.push(run.record);
         messages.push({ role: 'tool', tool_call_id: call.id, content: run.toolText });
+      }
+    }
+
+    // Some models (Gemini) still call the tool when told not to, or return nothing at all,
+    // which left the user with no answer until they asked again. Ask once more with the
+    // results written into the question and no tools in play, so the only move is to answer.
+    if (!answer.trim() && !signal?.aborted) {
+      for await (const ev of llm.stream({ messages: withoutTools(messages, base), signal })) {
+        if (ev.type === 'text') {
+          answer += ev.text;
+          emit({ type: 'text', text: ev.text });
+        }
       }
     }
   } catch (err) {
@@ -179,6 +192,25 @@ export async function runTurn(deps: AgentDeps, input: TurnInput, emit: (e: Agent
       }
     }
   }
+}
+
+/**
+ * The same request with the tool exchange folded into the user's turn as plain text.
+ * No tool calls or tool messages remain, so no tools need to be sent, which every
+ * provider accepts (some reject tool history without tool definitions).
+ */
+export function withoutTools(messages: ChatMessage[], base: number): ChatMessage[] {
+  const head = messages.slice(0, base - 1);
+  const question = messages[base - 1] as { role: 'user'; content: string };
+  const results = messages
+    .slice(base)
+    .flatMap((m) => (m.role === 'tool' ? [m.content] : []))
+    .join('\n\n---\n\n');
+  const content = results
+    ? `${question.content}\n\nSearch results gathered for this question:\n\n${results}\n\n` +
+      'Answer the question now from these results, citing them as [n]. No more searching is possible; say what you could not confirm.'
+    : question.content;
+  return [...head, { role: 'user', content }];
 }
 
 /** Remove [n] markers (and [n, m] lists) whose numbers match no source read this turn. */

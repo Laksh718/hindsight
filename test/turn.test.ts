@@ -133,6 +133,28 @@ test('model errors reach the user as an error event, and the question is still s
   assert.equal(store.all()[0]!.messages[0]!.content, 'hi');
 });
 
+test('a model that keeps calling the tool after the last round still answers, from the results, with no tools', async () => {
+  const store = await new MemoryStore(await mkdtemp(path.join(tmpdir(), 'hindsight-'))).load();
+  const call = (id: string, q: string): StreamEvent[] => [
+    { type: 'tool_calls', calls: [{ id, type: 'function', function: { name: 'web_search', arguments: JSON.stringify({ queries: [q] }) } }] },
+    { type: 'finish', reason: 'stop' },
+  ];
+  // Two rounds of search, then a third tool call where only an answer is allowed (as Gemini does).
+  const stubborn = scriptedModel(
+    [call('a', 'F1 winner'), call('b', 'Sao Paulo GP result'), call('c', 'one more'), [{ type: 'text', text: 'Norris won [1].' }]],
+    JSON.stringify({ title: 'F1', claims: [] }),
+  );
+  const events: AgentEvent[] = [];
+  await runTurn({ store, recaller: new Recaller(store), llm: stubborn.model, search: fakeSearch }, { text: 'Who won the last F1 race?', now: new Date(), tz: TZ }, (e) => events.push(e));
+
+  const done = events.find((e) => e.type === 'done');
+  assert.ok(done?.type === 'done');
+  assert.equal(done.message.content, 'Norris won [1].');
+  const rescue = stubborn.seen[3]!;
+  assert.ok(rescue.every((m) => m.role !== 'tool' && !(m.role === 'assistant' && m.tool_calls)));
+  assert.match(rescue.at(-1)!.content as string, /Who won the last F1 race\?[\s\S]*\[1\] About F1 winner[\s\S]*Answer the question now/);
+});
+
 test('citations that match no source read this turn are removed', () => {
   const known = new Set([1, 2]);
   assert.equal(stripUnknownCitations('Neon is $0 [1][3]. Supabase is $25 [10].', known), 'Neon is $0 [1]. Supabase is $25.');
